@@ -10,13 +10,15 @@ import Table from '@/components/ui/Table.vue'
 import Button from '@/components/ui/Button.vue'
 import Modal from '@/components/ui/Modal.vue'
 import api from '@/services/api'
+import { useAuthStore } from '@/stores/auth'
 import { useUiStore } from '@/stores/ui'
 
+const auth = useAuthStore()
 const uiStore = useUiStore()
+
 const search = ref('')
 const showModal = ref(false)
-const generandoCodigo = ref(false)
-const codigoVinculacion = ref('')
+const verificandoConexion = ref(false)
 const dispositivos = ref([])
 const cargando = ref(false)
 
@@ -24,15 +26,12 @@ const cargando = ref(false)
 const showDeleteModal = ref(false)
 const dispositivoAEliminar = ref(null)
 const eliminando = ref(false)
-const ocultosLocales = ref(
-  new Set(JSON.parse(localStorage.getItem('pulso_dispositivos_ocultos') || '[]'))
-)
 
 let intervaloSync = null
 
 const columns = [
   { key: 'nombre', label: 'Dispositivo' },
-  { key: 'tipo', label: 'Tipo' },
+  { key: 'tipo', label: 'Conexión' },
   { key: 'usuario', label: 'Asignado a' },
   { key: 'bateria', label: 'Batería', align: 'center' },
   { key: 'estado', label: 'Estado', align: 'center' },
@@ -52,114 +51,104 @@ const dispositivosFiltrados = computed(() => {
     (d) =>
       String(d.nombre || '').toLowerCase().includes(q) ||
       String(d.tipo || '').toLowerCase().includes(q) ||
-      String(d.usuario || '').toLowerCase().includes(q)
+      String(d.usuario || '').toLowerCase().includes(q) ||
+      String(d.estado || '').toLowerCase().includes(q)
   )
 })
 
-const guardarOcultos = () => {
-  localStorage.setItem(
-    'pulso_dispositivos_ocultos',
-    JSON.stringify(Array.from(ocultosLocales.value))
-  )
+const obtenerEmailUsuarioActivo = () => {
+  if (auth.usuario?.email) return String(auth.usuario.email).trim().toLowerCase()
+  try {
+    const userJson = localStorage.getItem('user') || localStorage.getItem('usuario')
+    if (userJson) {
+      const parsed = JSON.parse(userJson)
+      const mail = parsed.email || parsed.correo
+      if (mail) return String(mail).trim().toLowerCase()
+    }
+  } catch (_) {}
+  return localStorage.getItem('user_email') || ''
 }
 
-const cargarDispositivosReales = async () => {
-  cargando.value = true
+const construirHeaders = () => {
+  const email = obtenerEmailUsuarioActivo()
+  return {
+    ...(email ? { 'x-user-email': email } : {}),
+    'Cache-Control': 'no-cache'
+  }
+}
+
+const cargarDispositivosReales = async (silencioso = false) => {
+  if (!silencioso) cargando.value = true
   try {
-    const [resDisp, resMed, resPac] = await Promise.all([
-      api.get('/smartwatch/dispositivos').catch(() => ({ data: [] })),
-      api.get('/mediciones').catch(() => ({ data: [] })),
-      api.get('/pacientes').catch(() => ({ data: [] }))
+    const headers = construirHeaders()
+    const [resEstado, resPac] = await Promise.all([
+      api.get('/dispositivo/estado', { headers }).catch(() => ({ data: { data: null } })),
+      api.get('/pacientes', { headers }).catch(() => ({ data: [] }))
     ])
 
-    const vinculados = Array.isArray(resDisp.data) ? resDisp.data : []
-    const mediciones = resMed.data?.data || resMed.data || []
+    const vivo = resEstado.data?.data || null
     const pacientes = Array.isArray(resPac.data) ? resPac.data : []
-    const nombrePaciente = pacientes[0]?.nombre || 'Paciente Pulso'
+    const nombrePaciente = pacientes[0]?.nombre || auth.usuario?.nombre || 'Paciente Pulso'
 
-    const mapa = new Map()
-    let clavePrincipal = null
+    if (!vivo) {
+      dispositivos.value = []
+      return
+    }
 
-    // 1. Relojes vinculados desde /api/smartwatch/dispositivos
-    for (const v of vinculados) {
-      const modelo = v.modelo_reloj || 'Smartwatch Wear OS'
-      const id = String(v._id || modelo)
-      if (ocultosLocales.value.has(id) || ocultosLocales.value.has(modelo)) continue
+    const modelo = vivo.dispositivo || 'Galaxy Watch 6'
+    const conectado = Boolean(vivo.conectado)
+    const batNum = vivo.bateria?.valor !== undefined ? Number(vivo.bateria.valor) : NaN
+    const bateriaTexto = conectado && !isNaN(batNum) ? `${batNum}%` : '--'
 
-      if (!clavePrincipal) clavePrincipal = modelo
-      mapa.set(modelo, {
-        id,
-        rawId: v._id || null,
+    let estadoTexto = 'Desconectado'
+    if (conectado) {
+      estadoTexto = !isNaN(batNum) && batNum <= 20 ? 'Batería baja' : 'Conectado'
+    }
+
+    dispositivos.value = [
+      {
+        id: String(vivo._id || modelo),
         nombre: modelo,
-        tipo: 'Smartwatch Wear OS',
+        tipo: 'Bluetooth → App Móvil',
         usuario: nombrePaciente,
-        bateria: '--',
-        estado: 'Conectado'
+        bateria: bateriaTexto,
+        estado: estadoTexto,
+        ultimaSync: vivo.updated_at || ''
+      }
+    ]
+  } catch (_) {
+    if (!silencioso) dispositivos.value = []
+  } finally {
+    if (!silencioso) cargando.value = false
+  }
+}
+
+const abrirModalVincular = () => {
+  showModal.value = true
+}
+
+const verificarConexionAhora = async () => {
+  verificandoConexion.value = true
+  try {
+    await cargarDispositivosReales()
+    const activo = dispositivos.value.find((d) => d.estado !== 'Desconectado')
+    if (activo) {
+      showModal.value = false
+      uiStore.addToast({
+        tipo: 'success',
+        titulo: 'Reloj detectado',
+        mensaje: `${activo.nombre} está conectado vía Bluetooth.`
+      })
+    } else {
+      uiStore.addToast({
+        tipo: 'warning',
+        titulo: 'Sin señal Bluetooth aún',
+        mensaje: 'Asegúrate de tener Bluetooth activo en el teléfono y abrir Pulso en ambos dispositivos.'
       })
     }
-
-    // 2. Telemetría real desde /api/mediciones (unificada al dispositivo principal sin duplicar filas)
-    if (Array.isArray(mediciones)) {
-      for (const m of mediciones) {
-        const origenMed = m.origen || 'Smartwatch Wear OS'
-        const targetKey = clavePrincipal && mapa.has(clavePrincipal) ? clavePrincipal : origenMed
-
-        if (ocultosLocales.value.has(targetKey)) continue
-
-        if (!mapa.has(targetKey) && (m.origen || String(m.notas || '').toLowerCase().includes('smartwatch'))) {
-          mapa.set(targetKey, {
-            id: targetKey,
-            rawId: null,
-            nombre: targetKey,
-            tipo: 'Smartwatch Wear OS',
-            usuario: nombrePaciente,
-            bateria: '--',
-            estado: 'Conectado'
-          })
-        }
-
-        if (mapa.has(targetKey) && m.tipo_medicion === 'Batería smartwatch' && m.valor) {
-          const bat = Number(m.valor)
-          const item = mapa.get(targetKey)
-          item.bateria = `${bat}%`
-          item.estado = !isNaN(bat) && bat <= 20 ? 'Batería baja' : 'Conectado'
-        }
-      }
-    }
-
-    dispositivos.value = Array.from(mapa.values())
-  } catch (_) {
-    dispositivos.value = []
   } finally {
-    cargando.value = false
+    verificandoConexion.value = false
   }
-}
-
-const abrirModalVincular = async () => {
-  ocultosLocales.value.clear()
-  guardarOcultos()
-
-  showModal.value = true
-  codigoVinculacion.value = ''
-  generandoCodigo.value = true
-
-  try {
-    const res = await api.post('/smartwatch/generar-codigo')
-    codigoVinculacion.value = res.data?.codigo || ''
-  } catch (error) {
-    uiStore.addToast({
-      tipo: 'error',
-      titulo: 'Error al generar código',
-      mensaje: error.response?.data?.mensaje || 'No se pudo generar el código de vinculación.'
-    })
-  } finally {
-    generandoCodigo.value = false
-  }
-}
-
-const cerrarYActualizar = async () => {
-  showModal.value = false
-  await cargarDispositivosReales()
 }
 
 const confirmarEliminar = (dispositivo) => {
@@ -173,26 +162,13 @@ const eliminarDispositivo = async () => {
 
   eliminando.value = true
   try {
-    if (disp.rawId) {
-      await api.delete(`/smartwatch/dispositivos/${disp.rawId}`).catch(async () => {
-        await api.post('/smartwatch/desvincular', { id: disp.rawId, modelo_reloj: disp.nombre })
-      })
-    } else {
-      await api.post('/smartwatch/desvincular', { modelo_reloj: disp.nombre }).catch(() => {})
-    }
+    await api.delete('/dispositivo/estado', { headers: construirHeaders() })
 
-    ocultosLocales.value.add(disp.id)
-    ocultosLocales.value.add(disp.nombre)
-    guardarOcultos()
-
-    dispositivos.value = dispositivos.value.filter(
-      (d) => d.id !== disp.id && d.nombre !== disp.nombre
-    )
-
+    dispositivos.value = []
     uiStore.addToast({
       tipo: 'success',
-      titulo: 'Dispositivo eliminado',
-      mensaje: `${disp.nombre} fue desvinculado correctamente.`
+      titulo: 'Dispositivo desvinculado',
+      mensaje: `${disp.nombre} fue eliminado de tu lista de dispositivos.`
     })
     showDeleteModal.value = false
     dispositivoAEliminar.value = null
@@ -200,7 +176,7 @@ const eliminarDispositivo = async () => {
     uiStore.addToast({
       tipo: 'error',
       titulo: 'No se pudo eliminar',
-      mensaje: error.response?.data?.mensaje || 'Ocurrió un error al desvincular el dispositivo.'
+      mensaje: error.response?.data?.message || 'Ocurrió un error al desvincular el dispositivo.'
     })
   } finally {
     eliminando.value = false
@@ -209,7 +185,7 @@ const eliminarDispositivo = async () => {
 
 onMounted(() => {
   cargarDispositivosReales()
-  intervaloSync = setInterval(cargarDispositivosReales, 10000)
+  intervaloSync = setInterval(() => cargarDispositivosReales(true), 5000)
 })
 
 onUnmounted(() => {
@@ -221,7 +197,7 @@ onUnmounted(() => {
   <div>
     <PageHeader
       title="Dispositivos"
-      subtitle="Wearables y equipos médicos vinculados a Pulso"
+      subtitle="Wearables enlazados por Bluetooth a través de tu aplicación móvil Pulso"
       :breadcrumb="[{ label: 'Dashboard', to: '/' }, { label: 'Dispositivos' }]"
     >
       <template #actions>
@@ -235,7 +211,7 @@ onUnmounted(() => {
               <path stroke-linecap="round" stroke-linejoin="round" d="M12 4.5v15m7.5-7.5h-15" />
             </svg>
           </template>
-          Vincular dispositivo
+          Enlazar por Bluetooth
         </Button>
       </template>
     </PageHeader>
@@ -243,13 +219,13 @@ onUnmounted(() => {
     <Card class="!bg-[#FFFFFF] !border-[#DFE9E7]">
       <div class="flex flex-col lg:flex-row lg:items-center justify-between gap-3 mb-5">
         <SearchBar v-model="search" placeholder="Buscar dispositivo..." />
-        <FilterBar :filters="[{ label: 'Tipo' }, { label: 'Estado' }]" />
+        <FilterBar :filters="[{ label: 'Conexión' }, { label: 'Estado' }]" />
       </div>
 
       <div v-if="!cargando && dispositivosFiltrados.length === 0" class="py-12 text-center">
-        <p class="text-base font-semibold text-[#1F3B3D]">No hay dispositivos vinculados aún</p>
-        <p class="text-sm text-[#5C7678] mt-1">
-          Haz clic en <strong>Vincular dispositivo</strong> para obtener tu código de 6 dígitos e ingresarlo en el smartwatch.
+        <p class="text-base font-semibold text-[#1F3B3D]">No hay dispositivos enlazados aún</p>
+        <p class="text-sm text-[#5C7678] mt-1 max-w-md mx-auto">
+          Enlaza tu <strong>Samsung Galaxy Watch 6</strong> por Bluetooth con tu teléfono e inicia sesión en la app móvil <strong>Pulso</strong> para que aparezca aquí automáticamente.
         </p>
       </div>
 
@@ -288,53 +264,35 @@ onUnmounted(() => {
       </template>
     </Card>
 
-    <!-- Modal de Vinculación -->
-    <Modal v-model="showModal" title="Vincular Smartwatch Wear OS" size="md">
-      <div class="space-y-4 text-center py-2">
+    <!-- Modal de Instrucciones de Enlace Bluetooth -->
+    <Modal v-model="showModal" title="Enlazar Smartwatch por Bluetooth" size="md">
+      <div class="space-y-4 py-2 text-left">
         <p class="text-sm text-[#5C7678]">
-          Abre la aplicación <strong>Pulso</strong> en tu reloj inteligente e ingresa este código de 6 dígitos:
+          La sincronización funciona mediante Bluetooth directo entre tu reloj y tu teléfono móvil:
         </p>
 
-        <div v-if="generandoCodigo" class="py-6 text-sm font-medium text-[#2D6E73]">
-          Generando código de vinculación...
-        </div>
-
-        <div
-          v-else-if="codigoVinculacion"
-          class="flex items-center justify-center gap-2 bg-[#F4F8F7] border border-[#DFE9E7] py-5 px-4 rounded-2xl"
-        >
-          <span
-            v-for="(digito, idx) in codigoVinculacion.split('')"
-            :key="idx"
-            class="w-11 h-14 flex items-center justify-center bg-white border-2 border-[#2D6E73] rounded-xl text-2xl font-extrabold text-[#2D6E73] shadow-2xs"
-          >
-            {{ digito }}
-          </span>
-        </div>
-
-        <div v-else class="py-4 text-sm text-[#D64545]">
-          No se pudo obtener el código. Intenta nuevamente.
-        </div>
-
-        <p class="text-xs text-[#5C7678]">
-          El código tiene una vigencia de 10 minutos y asociará el reloj automáticamente a tu cuenta.
-        </p>
+        <ol class="space-y-2.5 text-sm text-[#1F3B3D] bg-[#F4F8F7] border border-[#DFE9E7] p-4 rounded-2xl list-decimal list-inside">
+          <li>Activa el <strong>Bluetooth</strong> en tu teléfono y verifica que el <strong>Galaxy Watch 6</strong> esté enlazado en Galaxy Wearable.</li>
+          <li>Abre la app <strong>Pulso</strong> en tu teléfono con esta misma cuenta (<strong>{{ obtenerEmailUsuarioActivo() || 'tu cuenta' }}</strong>).</li>
+          <li>Abre <strong>Pulso</strong> en tu reloj; en cuanto envíe su primera lectura o latido Bluetooth, aparecerá como <strong>Conectado</strong>.</li>
+        </ol>
       </div>
 
       <template #footer>
         <Button
           variant="ghost"
-          @click="abrirModalVincular"
+          @click="showModal = false"
           class="!text-[#5C7678] hover:!bg-[#E9F2F1] hover:!text-[#1F3B3D]"
         >
-          Generar nuevo código
+          Cerrar
         </Button>
         <Button
           variant="primary"
-          @click="cerrarYActualizar"
+          :disabled="verificandoConexion"
+          @click="verificarConexionAhora"
           class="!bg-[#2D6E73] hover:!bg-[#1B494D] !text-white !border-transparent"
         >
-          Listo, verificar reloj
+          {{ verificandoConexion ? 'Verificando...' : 'Verificar conexión ahora' }}
         </Button>
       </template>
     </Modal>
@@ -343,10 +301,10 @@ onUnmounted(() => {
     <Modal v-model="showDeleteModal" title="Desvincular dispositivo" size="sm">
       <div class="space-y-3 py-2">
         <p class="text-sm text-[#1F3B3D]">
-          ¿Seguro que deseas eliminar <strong>{{ dispositivoAEliminar?.nombre }}</strong> de tu lista de dispositivos conectados?
+          ¿Seguro que deseas eliminar <strong>{{ dispositivoAEliminar?.nombre }}</strong> de tu lista de dispositivos?
         </p>
         <p class="text-xs text-[#5C7678]">
-          Podrás volver a vincularlo en cualquier momento generando un nuevo código de 6 dígitos.
+          Volverá a aparecer automáticamente si la app móvil detecta el reloj conectado por Bluetooth nuevamente.
         </p>
       </div>
 

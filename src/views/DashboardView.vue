@@ -7,10 +7,15 @@ import Badge from '@/components/common/Badge.vue'
 import Button from '@/components/ui/Button.vue'
 
 const mediciones = ref([])
+const smartwatchEstado = ref(null)
 const medicamentosRaw = ref([])
 const eventosRaw = ref([])
 const notificacionesRaw = ref([])
 const nombreUsuarioActivo = ref('Paciente')
+const sincronizando = ref(false)
+
+let cargando = false
+let intervaloDashboard = null
 
 const obtenerEmailUsuarioActivo = () => {
   try {
@@ -36,6 +41,10 @@ const obtenerEmailUsuarioActivo = () => {
 }
 
 const cargarDashboard = async () => {
+  if (cargando) return
+  cargando = true
+  sincronizando.value = true
+
   const email = obtenerEmailUsuarioActivo()
   const headers = {
     'Cache-Control': 'no-cache',
@@ -43,8 +52,11 @@ const cargarDashboard = async () => {
   }
 
   try {
-    const [resMediciones, resMeds, resEventos, resNotifs] = await Promise.all([
+    const [resMediciones, resWatch, resMeds, resEventos, resNotifs] = await Promise.all([
       api.get('/mediciones', { headers }).catch(() => ({ data: [] })),
+      api.get('/smartwatch/estado', { headers }).catch(() =>
+        api.get('/smartwatch/telemetria', { headers }).catch(() => ({ data: null }))
+      ),
       api.get('/medicamentos', { headers }).catch(() => ({ data: [] })),
       api.get('/eventos', { headers }).catch(() => ({ data: [] })),
       api.get('/notificaciones', { headers }).catch(() => ({ data: [] }))
@@ -52,6 +64,11 @@ const cargarDashboard = async () => {
 
     const listaMediciones = resMediciones.data?.data || resMediciones.data || []
     mediciones.value = Array.isArray(listaMediciones) ? listaMediciones : []
+
+    const rawWatch = resWatch?.data?.data || resWatch?.data || null
+    smartwatchEstado.value = Array.isArray(rawWatch)
+      ? rawWatch[rawWatch.length - 1] || null
+      : rawWatch
 
     const listaMeds = resMeds.data?.data || resMeds.data || []
     medicamentosRaw.value = Array.isArray(listaMeds) ? listaMeds : []
@@ -61,7 +78,11 @@ const cargarDashboard = async () => {
 
     const listaNotifs = resNotifs.data?.data || resNotifs.data || []
     notificacionesRaw.value = Array.isArray(listaNotifs) ? listaNotifs : []
-  } catch (_) {}
+  } catch (_) {
+  } finally {
+    cargando = false
+    sincronizando.value = false
+  }
 }
 
 const buscarUltimaMedicion = (patronRegex) => {
@@ -77,71 +98,111 @@ const buscarUltimaMedicion = (patronRegex) => {
   })[filtradas.length - 1]
 }
 
-const vitals = computed(() => {
-  const fc = buscarUltimaMedicion(/card|pulso|ritmo/i)
-  const presion = buscarUltimaMedicion(/presi/i)
-  const oxigeno = buscarUltimaMedicion(/ox|spo2/i)
-  const temp = buscarUltimaMedicion(/temp/i)
-  const pasos = buscarUltimaMedicion(/paso/i)
-  const bateria = buscarUltimaMedicion(/bater|reloj|dispositivo/i)
+const limpiarNumero = (val) => {
+  if (val === null || val === undefined || val === '') return null
+  const num = parseFloat(String(val).replace(/[^\d.]/g, ''))
+  return isNaN(num) ? null : num
+}
 
-  const tempVal = temp ? parseFloat(String(temp.valor).replace(/[^\d.]/g, '')) : NaN
-  const tempFueraRango = !isNaN(tempVal) && (tempVal >= 38.0 || tempVal < 35.0)
+const formatearFechaWatch = (ts) => {
+  if (!ts) return 'Sincronizado vía app móvil'
+  const normalizado =
+    typeof ts === 'string'
+      ? ts.replace(/(\.\d{3})\d+(Z|[+-]\d{2}:\d{2})$/, '$1$2')
+      : ts
+  const d = new Date(normalizado)
+  if (isNaN(d.getTime())) return String(ts)
+
+  const hoy = new Date()
+  const esHoy =
+    d.getDate() === hoy.getDate() &&
+    d.getMonth() === hoy.getMonth() &&
+    d.getFullYear() === hoy.getFullYear()
+
+  const hora = d.toLocaleTimeString('es-MX', {
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: true
+  })
+
+  if (esHoy) return `Hoy · ${hora}`
+
+  const fecha = d.toLocaleDateString('es-MX', {
+    day: '2-digit',
+    month: 'short'
+  })
+  return `${fecha} · ${hora}`
+}
+
+const vitals = computed(() => {
+  const watch = smartwatchEstado.value || {}
+
+  const fcMed = buscarUltimaMedicion(/card|pulso|ritmo/i)
+  const oxMed = buscarUltimaMedicion(/ox|spo2/i)
+  const pasosMed = buscarUltimaMedicion(/paso/i)
+  const batMed = buscarUltimaMedicion(/bater|reloj|dispositivo/i)
+
+  const bpmVal = limpiarNumero(watch.bpm) ?? limpiarNumero(fcMed?.valor)
+  const spo2Val = limpiarNumero(watch.spo2) ?? limpiarNumero(oxMed?.valor)
+  const pasosVal = limpiarNumero(watch.pasos) ?? limpiarNumero(pasosMed?.valor)
+  const bateriaVal = limpiarNumero(watch.bateria) ?? limpiarNumero(batMed?.valor)
+
+  const watchHora = watch.timestamp || watch.updated_at || watch.fecha_hora
+  const modeloReloj = watch.modelo_reloj || 'Galaxy Watch 6'
+  const hayEmergencia = Boolean(watch.emergencia_activa || watch.sos_activo)
 
   return [
     {
       label: 'Frecuencia cardíaca',
-      value: fc ? fc.valor : '--',
-      unit: fc?.unidad || 'bpm',
-      status: fc ? 'normal' : 'empty',
+      value: bpmVal !== null && bpmVal > 0 ? Math.round(bpmVal) : '--',
+      unit: 'bpm',
+      status: bpmVal !== null && bpmVal > 0 ? (bpmVal > 120 || bpmVal < 45 ? 'alert' : 'normal') : 'empty',
       bg: 'bg-[#FDECEC]',
       color: 'text-[#D64545]',
-      trend: fc?.fecha_hora || 'Sin lecturas registradas'
-    },
-    {
-      label: 'Presión arterial',
-      value: presion ? presion.valor : '--',
-      unit: presion?.unidad || 'mmHg',
-      status: presion ? 'normal' : 'empty',
-      bg: 'bg-[#E9F2F1]',
-      color: 'text-[#2D6E73]',
-      trend: presion?.fecha_hora || 'Sin lecturas registradas'
+      trend: watch.bpm
+        ? `Reloj · ${formatearFechaWatch(watchHora)}`
+        : fcMed?.fecha_hora
+          ? `Última lectura · ${formatearFechaWatch(fcMed.fecha_hora)}`
+          : 'Sin lecturas registradas'
     },
     {
       label: 'Oxígeno en sangre',
-      value: oxigeno ? oxigeno.valor : '--',
-      unit: oxigeno?.unidad || '%SpO₂',
-      status: oxigeno ? 'normal' : 'empty',
+      value: spo2Val !== null && spo2Val > 0 ? Math.round(spo2Val) : '--',
+      unit: '%SpO₂',
+      status: spo2Val !== null && spo2Val > 0 ? (spo2Val < 92 ? 'alert' : 'normal') : 'empty',
       bg: 'bg-[#E9F2F1]',
       color: 'text-[#2D6E73]',
-      trend: oxigeno?.fecha_hora || 'Sin lecturas registradas'
-    },
-    {
-      label: 'Temperatura',
-      value: temp ? temp.valor : '--',
-      unit: temp?.unidad || '°C',
-      status: !temp ? 'empty' : tempFueraRango ? 'alert' : 'normal',
-      bg: tempFueraRango ? 'bg-[#FDECEC]' : 'bg-[#FFF4E0]',
-      color: tempFueraRango ? 'text-[#D64545]' : 'text-[#F2A33A]',
-      trend: temp?.fecha_hora || 'Sin lecturas registradas'
+      trend: watch.spo2
+        ? `Reloj · ${formatearFechaWatch(watchHora)}`
+        : oxMed?.fecha_hora
+          ? `Última lectura · ${formatearFechaWatch(oxMed.fecha_hora)}`
+          : 'Sin lecturas registradas'
     },
     {
       label: 'Pasos diarios',
-      value: pasos ? pasos.valor : '--',
-      unit: pasos?.unidad || 'pasos',
-      status: pasos ? 'normal' : 'empty',
+      value: pasosVal !== null ? Math.round(pasosVal).toLocaleString('es-MX') : '--',
+      unit: 'pasos',
+      status: pasosVal !== null ? 'normal' : 'empty',
       bg: 'bg-[#E6F5EC]',
       color: 'text-[#3FA672]',
-      trend: pasos?.fecha_hora || 'Sin lecturas registradas'
+      trend: watch.pasos !== undefined
+        ? `Reloj · ${formatearFechaWatch(watchHora)}`
+        : pasosMed?.fecha_hora
+          ? `Última lectura · ${formatearFechaWatch(pasosMed.fecha_hora)}`
+          : 'Sin lecturas registradas'
     },
     {
       label: 'Estado del dispositivo',
-      value: bateria ? bateria.valor : '--',
-      unit: bateria?.unidad || '% batería',
-      status: bateria ? 'normal' : 'empty',
-      bg: 'bg-[#E9F2F1]',
-      color: 'text-[#2D6E73]',
-      trend: bateria ? 'Galaxy Watch conectado' : 'Sin lecturas de reloj'
+      value: bateriaVal !== null ? Math.round(bateriaVal) : '--',
+      unit: '% batería',
+      status: hayEmergencia ? 'alert' : bateriaVal !== null ? 'normal' : 'empty',
+      bg: hayEmergencia ? 'bg-[#FDECEC]' : 'bg-[#E9F2F1]',
+      color: hayEmergencia ? 'text-[#D64545]' : 'text-[#2D6E73]',
+      trend: hayEmergencia
+        ? '¡Alerta SOS activa!'
+        : bateriaVal !== null
+          ? `${modeloReloj} · ${formatearFechaWatch(watchHora || batMed?.fecha_hora)}`
+          : 'Sin lecturas de reloj'
     }
   ]
 })
@@ -175,12 +236,40 @@ const chartData = computed(() => {
     .filter((m) => /card|pulso|ritmo/i.test(String(m.tipo_medicion || m.tipo || '')))
     .slice(-12)
 
-  return lecturasFC
-    .map((m) => ({
-      valor: parseFloat(String(m.valor).replace(/[^\d.]/g, '')),
-      hora: m.fecha_hora ? String(m.fecha_hora).slice(11, 16) : ''
-    }))
-    .filter((item) => !isNaN(item.valor))
+  const puntos = lecturasFC
+    .map((m) => {
+      let horaLabel = ''
+      if (m.fecha_hora) {
+        const norm = String(m.fecha_hora).replace(/(\.\d{3})\d+(Z|[+-]\d{2}:\d{2})$/, '$1$2')
+        const d = new Date(norm)
+        horaLabel = !isNaN(d.getTime())
+          ? d.toLocaleTimeString('es-MX', { hour: '2-digit', minute: '2-digit', hour12: false })
+          : String(m.fecha_hora).slice(11, 16)
+      }
+      return {
+        valor: limpiarNumero(m.valor),
+        hora: horaLabel
+      }
+    })
+    .filter((item) => item.valor !== null && item.valor > 0)
+
+  const watchBpm = limpiarNumero(smartwatchEstado.value?.bpm)
+  if (watchBpm && watchBpm > 0) {
+    let horaActual = ''
+    const ts = smartwatchEstado.value?.timestamp
+    if (ts) {
+      const norm = typeof ts === 'string' ? ts.replace(/(\.\d{3})\d+(Z|[+-]\d{2}:\d{2})$/, '$1$2') : ts
+      const d = new Date(norm)
+      if (!isNaN(d.getTime())) {
+        horaActual = d.toLocaleTimeString('es-MX', { hour: '2-digit', minute: '2-digit', hour12: false })
+      }
+    }
+    if (puntos.length === 0 || puntos[puntos.length - 1].valor !== watchBpm) {
+      puntos.push({ valor: watchBpm, hora: horaActual })
+    }
+  }
+
+  return puntos.slice(-12)
 })
 
 const chartWidth = 640
@@ -220,16 +309,51 @@ const chartCircles = computed(() => {
   }))
 })
 
-let intervaloDashboard = null
-
 onMounted(() => {
   cargarDashboard()
-  intervaloDashboard = setInterval(cargarDashboard, 5000)
+  intervaloDashboard = setInterval(cargarDashboard, 3000)
 })
 
 onUnmounted(() => {
   if (intervaloDashboard) clearInterval(intervaloDashboard)
 })
+// Dentro del <script setup> de tu DashboardView.vue (Inicio)
+const cargarDatosInicio = async () => {
+  const headers = { 'x-user-email': emailUsuario, 'Cache-Control': 'no-cache' }
+
+  const [resEstado, resMediciones] = await Promise.all([
+    api.get('/dispositivo/estado', { headers }),
+    api.get('/mediciones', { headers })
+  ])
+
+  const vivo = resEstado.data?.data || {}
+  const historial = resMediciones.data?.data || []
+
+  // 1) Las 4 tarjetas superiores leen el estado en vivo del Galaxy Watch 6
+  frecuenciaCardiaca.value = vivo.frecuencia_cardiaca?.valor || '--'
+  horaFrecuencia.value = vivo.frecuencia_cardiaca?.fecha_hora || 'Sin lecturas'
+
+  oxigenoSangre.value = vivo.oxigeno_sangre?.valor || '--'
+  horaOxigeno.value = vivo.oxigeno_sangre?.fecha_hora || 'Sin lecturas'
+
+  pasosDiarios.value = vivo.pasos_diarios?.valor || '0'
+  horaPasos.value = vivo.pasos_diarios?.fecha_hora || 'Hoy'
+
+  bateriaReloj.value = vivo.bateria?.valor || '--'
+  dispositivoNombre.value = vivo.dispositivo || 'Galaxy Watch 6'
+  dispositivoConectado.value = Boolean(vivo.conectado)
+
+  // 2) La gráfica toma las últimas 12 lecturas significativas de Frecuencia Cardíaca en orden cronológico
+  const lecturasPulso = historial
+    .filter(m => /cardíaca|cardiaca|pulso/i.test(String(m.tipo_medicion || '')))
+    .slice(0, 12)
+    .reverse()
+
+  puntosGrafica.value = lecturasPulso.map(m => ({
+    hora: String(m.fecha_hora || '').slice(11, 16) || '--:--',
+    valor: Number(m.valor) || 0
+  }))
+}
 </script>
 
 <template>
@@ -258,7 +382,7 @@ onUnmounted(() => {
     </PageHeader>
 
     <!-- Tarjetas de signos vitales -->
-    <div class="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-4 mb-6">
+    <div class="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4 mb-6">
       <div
         v-for="vital in vitals"
         :key="vital.label"
@@ -268,15 +392,13 @@ onUnmounted(() => {
           <div class="h-11 w-11 rounded-xl flex items-center justify-center" :class="vital.bg">
             <svg xmlns="http://www.w3.org/2000/svg" class="h-5 w-5" :class="vital.color" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
               <path v-if="vital.label.includes('cardíaca')" stroke-linecap="round" stroke-linejoin="round" d="M2 12h4l1.5-4L12 18l2-9 1.5 3H22" />
-              <path v-else-if="vital.label.includes('Presión')" stroke-linecap="round" stroke-linejoin="round" d="M12 21s-7-4.5-9.5-9A5.5 5.5 0 0112 6a5.5 5.5 0 019.5 6c-2.5 4.5-9.5 9-9.5 9z" />
               <path v-else-if="vital.label.includes('Oxígeno')" stroke-linecap="round" stroke-linejoin="round" d="M12 2.25s6 6.06 6 10.5a6 6 0 11-12 0c0-4.44 6-10.5 6-10.5z" />
-              <path v-else-if="vital.label.includes('Temperatura')" stroke-linecap="round" stroke-linejoin="round" d="M10.5 4.5a1.5 1.5 0 013 0v8.19a4 4 0 11-3 0V4.5z" />
               <path v-else-if="vital.label.includes('Pasos')" stroke-linecap="round" stroke-linejoin="round" d="M6 3.5c1.5 0 2.25 1 2.25 2.25S7.5 8 6 8s-2.25-1-2.25-1.25S4.5 3.5 6 3.5zM15 10.5c1.5 0 2.25 1 2.25 2.25S16.5 15 15 15s-2.25-1-2.25-1.25.75-3.25 2.25-3.25zM4.5 10s.5 4 3 4 2-2.5 3.5-2.5M13.5 17s.5 4 3 4 2-2.5 3.5-2.5" />
               <path v-else stroke-linecap="round" stroke-linejoin="round" d="M9 3H5.25A2.25 2.25 0 003 5.25v13.5A2.25 2.25 0 005.25 21h13.5A2.25 2.25 0 0021 18.75V15M9 3v6h6M9 3l6 6M15 3h6v6" />
             </svg>
           </div>
-        <Badge :variant="vital.status === 'alert' ? 'danger' : vital.status === 'normal' ? 'success' : 'neutral'">
-            {{ vital.status === 'alert' ? 'Fuera de rango' : vital.status === 'normal' ? 'Registrado' : 'Sin datos' }}
+          <Badge :variant="vital.status === 'alert' ? 'danger' : vital.status === 'normal' ? 'success' : 'neutral'">
+            {{ vital.status === 'alert' ? 'Fuera de rango' : vital.status === 'normal' ? 'Conectado' : 'Sin datos' }}
           </Badge>
         </div>
         <p class="text-xs font-medium text-[#5C7678] mb-1">{{ vital.label }}</p>

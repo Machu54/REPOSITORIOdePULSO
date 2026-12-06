@@ -4,7 +4,7 @@
       <div>
         <h1 class="text-2xl font-bold text-[#1F3B3D]">Historial Médico Cifrado</h1>
         <p class="text-sm text-[#5C7678] mt-1">
-          Información encriptada en servidor con el Algoritmo de Cifrado César (+5).
+          Información protegida 
         </p>
       </div>
       <button
